@@ -3,7 +3,8 @@
 # hostapd (test/stubs), using a dummy interface as the wifi card. Checks that
 # the hotspot waits for a late card, leaves a card the host uses alone, hands
 # the card back on stop, restarts when hostapd dies or the AP stops being
-# enabled, and waits longer between restarts when it keeps failing.
+# enabled, waits longer between restarts when it keeps failing, and gives up
+# after a few failed tries until a reboot or a restart of the app.
 #
 # Usage: test/run-tests.sh   (needs Docker; builds the image first)
 set -u
@@ -179,6 +180,23 @@ check "next failure restarts at once" "wait_for 15 'after_reset | grep -q \"host
 echo "14. count from an earlier boot is ignored"
 start "touch /tmp/sim/present /tmp/sim/hostapd_die; mkdir -p /var/lib/avado-wifi; echo 'another-boot 6' > /var/lib/avado-wifi/failures"
 check "restarts at once" "wait_for 15 'logs | grep -q \"hostapd exited\"' && sleep 1 && ! logs | grep -q 'in a row'"
+
+echo "15. keeps failing: gives up, hands the card back and leaves it alone"
+start "touch /tmp/sim/present /tmp/sim/hostapd_always_die" --restart always -e BACKOFF_BASE=1 -e BACKOFF_MAX=2 -e GIVE_UP_AFTER=3
+check "gives up after 3 tries" "wait_for 90 'logs | grep -q \"failed 3 times in a row. Giving up until the AVADO restarts\"'"
+check "card handed back" "[ \"\$(events | tail -1)\" = handed-back ]"
+CLAIMS=$(events | grep -c claimed)
+sleep 8
+check "no new try afterwards" "[ \$(events | grep -c claimed) -eq $CLAIMS ] && [ \"\$(state | cut -d' ' -f1)\" = running ]"
+check "only 2 restarts by Docker" "[ \"\$(state | cut -d' ' -f3)\" = 2 ]"
+T0=$(date +%s); docker stop -t 60 $C >/dev/null; T1=$(date +%s)
+check "docker stop after giving up: <= 5 s (took $((T1 - T0)) s), exit 0" "[ $((T1 - T0)) -le 5 ] && [ \"\$(state | cut -d' ' -f2)\" = 0 ]"
+
+echo "16. restarting the app after giving up: one more try, then gives up again at once"
+docker start $C >/dev/null
+check "says it tries once more" "wait_for 10 'logs | grep -q \"Restarted after giving up: trying once more\"'"
+check "claims the card again" "wait_for 20 '[ \$(events | grep -c claimed) -gt $CLAIMS ]'"
+check "gives up again without waiting" "wait_for 30 '[ \$(logs | grep -c \"Giving up until the AVADO restarts\") -ge 2 ]' && ! logs | sed -n '/trying once more/,\$p' | grep -q 'waiting'"
 
 docker rm -f $C >/dev/null 2>&1
 rm -rf "$WORK"

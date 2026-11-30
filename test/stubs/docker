@@ -20,6 +20,14 @@ case "$last" in
     present && printf 'phy#0\n\tInterface wlp1s0\n\t\ttype managed\n' ;;
   *"/phy80211 && echo"*)
     present && echo wlp1s0 ;;
+  *"/flags"*)
+    # host_use: switched on, in the host's network settings, else operstate
+    if [ -f $S/admin_up ]; then echo "switched on"
+    elif [ -f $S/host_config ]; then echo "in the network settings"
+    else
+      st=$(cat $S/opstate 2>/dev/null || echo down)
+      [ "$st" = down ] && echo free || echo "state '$st'"
+    fi ;;
   *operstate*)
     present && cat $S/opstate 2>/dev/null || echo down ;;
   *"phy80211/name"*)

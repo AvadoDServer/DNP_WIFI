@@ -10,6 +10,8 @@
 #   is still on its way back from a previous container: that takes up to ~2
 #   minutes, see dappnode/DNP_WIFI#33). We keep looking for it instead of giving
 #   up, so the hotspot comes back on its own without a reboot.
+# - A card the host uses itself (a box that reaches the router over wifi) is
+#   never taken, not even while its connection is briefly down.
 # - On stop (update, restart, reboot) the card is handed straight back to the
 #   host, so the next start finds it at once.
 # - A watchdog checks the access point every few seconds. If hostapd dies, the
@@ -111,6 +113,25 @@ on_container_with_host_pid() {
   docker run --rm --privileged --pid=host --net="container:${HOSTNAME}" --entrypoint /bin/sh "${CONTAINER_IMAGE}" -c "$1" >/dev/null 2>&1
 }
 
+# Is the host using this card? Prints "free" or the reason it is in use.
+# A card the host switched on (ifupdown + wpa_supplicant) belongs to the host
+# even while it is briefly disconnected: its operstate then reads "down", the
+# same as an unused card, and taking it would cut off a box that reaches the
+# router over wifi. A card named in the host's network settings belongs to
+# the host too; that also covers boot, before ifupdown switches it on.
+host_use() {
+  on_host "
+    i='$1'
+    flags=\$(cat /sys/class/net/\$i/flags 2>/dev/null || echo 0)
+    if [ \$((flags & 1)) -ne 0 ]; then echo 'switched on'; exit 0; fi
+    if cat /proc/1/root/etc/network/interfaces /proc/1/root/etc/network/interfaces.d/* 2>/dev/null |
+        grep -E '^[[:space:]]*(auto|allow-[a-z-]+|iface)[[:space:]]' | grep -qw \"\$i\"; then
+      echo 'in the network settings'; exit 0
+    fi
+    state=\$(cat /sys/class/net/\$i/operstate 2>/dev/null)
+    if [ \"\$state\" = down ]; then echo free; else echo \"state '\$state'\"; fi"
+}
+
 # Poll fast at first, then slower, so a box without wifi does not spawn a
 # helper container every few seconds forever.
 wait_delay() {
@@ -123,7 +144,7 @@ wait_delay() {
 
 # Find the wifi interface on the host and move its phy into this container.
 claim_interface() {
-  local attempt=0 iface opstate
+  local attempt=0 iface use
   while true; do
     if [ -n "$INTERFACE" ]; then
       iface=$(on_host "test -d /sys/class/net/${INTERFACE}/phy80211 && echo ${INTERFACE}")
@@ -134,10 +155,10 @@ claim_interface() {
     if [ -z "$iface" ]; then
       [ $((attempt % 6)) -eq 0 ] && log "No wifi interface on the host yet, waiting (attempt $((attempt + 1)))."
     else
-      opstate=$(on_host "cat /sys/class/net/${iface}/operstate")
-      if [ "$opstate" != "down" ]; then
+      use=$(host_use "$iface")
+      if [ "$use" != "free" ]; then
         # The host is using the card (e.g. connected to a network). Do not take it.
-        [ $((attempt % 6)) -eq 0 ] && log "Interface ${iface} is in use on the host (state '${opstate}'), waiting."
+        [ $((attempt % 6)) -eq 0 ] && log "Interface ${iface} is in use on the host (${use}), waiting."
       else
         PHY=$(on_host "cat /sys/class/net/${iface}/phy80211/name")
         if [ -z "$PHY" ]; then

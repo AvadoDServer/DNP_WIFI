@@ -1,9 +1,9 @@
 #!/bin/bash
 # Runs build/wlanstart.sh in the real image with a fake docker CLI and a fake
 # hostapd (test/stubs), using a dummy interface as the wifi card. Checks that
-# the hotspot waits for a late card, hands the card back on stop, restarts
-# when hostapd dies or the AP stops being enabled, and waits longer between
-# restarts when it keeps failing.
+# the hotspot waits for a late card, leaves a card the host uses alone, hands
+# the card back on stop, restarts when hostapd dies or the AP stops being
+# enabled, and waits longer between restarts when it keeps failing.
 #
 # Usage: test/run-tests.sh   (needs Docker; builds the image first)
 set -u
@@ -76,6 +76,18 @@ start "touch /tmp/sim/present; echo up > /tmp/sim/opstate"
 check "does not take it" "wait_for 5 'logs | grep -q \"is in use on the host\"' && ! events | grep -q claimed"
 echo down > "$WORK/sim/opstate"
 check "claims it when down" "wait_for 25 'logs | grep -q \"Starting hostapd\"'"
+
+echo "4b. card switched on by the host but disconnected (wifi uplink): never taken"
+start "touch /tmp/sim/present /tmp/sim/admin_up"
+check "says the host uses it" "wait_for 5 'logs | grep -q \"is in use on the host (switched on)\"'"
+sleep 12
+check "still not taken after the next check" "! events | grep -q claimed && ! logs | grep -q \"Starting hostapd\""
+rm -f "$WORK/sim/admin_up"
+check "claims it once the host switches it off" "wait_for 25 'logs | grep -q \"Starting hostapd\"'"
+
+echo "4c. card in the host's network settings: not taken"
+start "touch /tmp/sim/present /tmp/sim/host_config"
+check "says it is in the network settings" "wait_for 5 'logs | grep -q \"is in use on the host (in the network settings)\"' && ! events | grep -q claimed"
 
 echo "5. hostapd dies: restart via restart policy, card claimed again"
 start "touch /tmp/sim/present" --restart always

@@ -20,8 +20,11 @@
 #   the card up from scratch.
 # - If that keeps happening (for example a card whose firmware crashes every
 #   time the access point starts), each new try waits longer: the first
-#   restart is immediate, then 30 s, 1, 2, 4, 8 and at most 10 minutes. The
-#   count starts over after 10 minutes of a working access point or a reboot.
+#   restart is immediate, then 30 s, 1 and 2 minutes. After 5 failed tries in
+#   a row it gives up until the AVADO restarts: the card is handed back to the
+#   host and left alone, instead of being reset over and over all day.
+#   Restarting the WiFi app gives it one more try. The count starts over after
+#   10 minutes of a working access point or a reboot.
 
 # Default values
 true ${SUBNET:=172.33.12.0}
@@ -47,6 +50,8 @@ true ${START_GRACE:=60}
 true ${BACKOFF_BASE:=30}
 true ${BACKOFF_MAX:=600}
 true ${STABLE_AFTER:=600}
+# Failed tries in a row after which the hotspot stops trying until a reboot.
+true ${GIVE_UP_AFTER:=5}
 
 WLAN=wlan0
 HOSTAPD_CONF=/etc/hostapd.conf
@@ -318,16 +323,30 @@ backoff_delay() {
   echo "$delay"
 }
 
+save_failures() {
+  mkdir -p "$(dirname "$FAILURES_FILE")"
+  echo "$BOOT_ID $1" > "$FAILURES_FILE"
+}
+
+# Stop trying until the AVADO restarts. The card is already back on the host.
+# Stays running (and stops fast) so Docker's restart policy does not start
+# another try; only a reboot, an update or restarting the app does.
+give_up() {
+  log "[Error] The access point failed $1 times in a row. Giving up until the AVADO restarts, so the wifi card is left alone. Restart the WiFi app to try again."
+  while true; do pause 3600; done
+}
+
 # Restart the whole container (Docker's restart policy brings it back). The
 # card goes back to the host first; if this keeps failing, wait longer before
-# each new try so a crashing card is not reset over and over.
+# each new try so a crashing card is not reset over and over, and give up
+# after GIVE_UP_AFTER tries in a row.
 restart_container() {
   local failures delay
   log "[Error] $1. Restarting the access point."
   release
   failures=$(( $(failures_so_far) + 1 ))
-  mkdir -p "$(dirname "$FAILURES_FILE")"
-  echo "$BOOT_ID $failures" > "$FAILURES_FILE"
+  save_failures "$failures"
+  [ "$failures" -ge "$GIVE_UP_AFTER" ] && give_up "$failures"
   delay=$(backoff_delay "$failures")
   if [ "$delay" -gt 0 ]; then
     log "Failed ${failures} times in a row: waiting ${delay} s before the next try, so the wifi card can recover."
@@ -343,6 +362,14 @@ restart_container() {
 
 # A count from an earlier boot does not apply any more.
 [ "$(failures_so_far)" -eq 0 ] && rm -f "$FAILURES_FILE"
+
+# After giving up this container never exits by itself, so a start with the
+# full count means someone restarted the app: one more try, and if that
+# fails too, give up again at once.
+if [ "$(failures_so_far)" -ge "$GIVE_UP_AFTER" ]; then
+  log "Restarted after giving up: trying once more."
+  save_failures $((GIVE_UP_AFTER - 1))
+fi
 
 claim_interface
 write_hostapd_conf

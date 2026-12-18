@@ -1,0 +1,8 @@
+#!/bin/sh
+# Real iptables-legacy, unless the test plays a host that has not loaded the
+# old iptables modules (AVADO OS 2); then it fails the way it does there.
+if [ -f /tmp/sim/no_legacy ]; then
+  echo "iptables v1.8.13 (legacy): can't initialize iptables table \`nat': Table does not exist (do you need to insmod?)" >&2
+  exit 3
+fi
+exec /usr/sbin/iptables-legacy "$@"

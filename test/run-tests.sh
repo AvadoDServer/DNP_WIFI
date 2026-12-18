@@ -58,6 +58,21 @@ check "ip_forward on" "[ \"\$(docker exec $C cat /proc/sys/net/ipv4/ip_forward)\
 sleep 6
 check "watchdog quiet on a healthy AP" "! logs | grep -q Warning"
 
+echo "1b. host without the old iptables modules (AVADO OS 2): NAT through nftables"
+start "touch /tmp/sim/present /tmp/sim/no_legacy"
+check "hostapd started" "wait_for 10 'logs | grep -q \"Starting hostapd\"'"
+check "NAT rule (nftables)" "docker exec $C iptables -t nat -S POSTROUTING | grep -q '172.33.12.0/24.*MASQUERADE'"
+check "log says why" "logs | grep -q 'iptables-legacy does not work on this kernel'"
+
+echo "1c. NAT rule limited to the chosen interfaces (OUTGOINGS), also through nftables"
+start "touch /tmp/sim/present /tmp/sim/no_legacy" -e OUTGOINGS=eth0,eth1
+wait_for 10 'logs | grep -q "Starting hostapd"'
+check "one rule per interface" "[ \"\$(docker exec $C iptables -t nat -S POSTROUTING | grep -Ec '172.33.12.0/24 -o eth[01] -j MASQUERADE')\" = 2 ]"
+
+echo "1d. no working iptables at all: says so"
+start "touch /tmp/sim/present /tmp/sim/no_legacy; printf '#!/bin/sh\nexit 4\n' > /usr/local/bin/iptables; chmod +x /usr/local/bin/iptables"
+check "logs the error" "wait_for 10 'logs | grep -q \"Error.*WiFi clients cannot reach\"'"
+
 echo "2. docker stop: fast, exit 0, card handed back"
 T0=$(date +%s); docker stop -t 60 $C >/dev/null; T1=$(date +%s)
 check "stopped in <= 5 s (took $((T1 - T0)) s)" "[ $((T1 - T0)) -le 5 ]"

@@ -227,9 +227,27 @@ log-facility=-
 EOF
 }
 
-# iptables-legacy keeps the same backend as the previous images.
-IPTABLES=iptables
-command -v iptables-legacy >/dev/null 2>&1 && IPTABLES=iptables-legacy
+# Let wifi clients reach the AVADO and the internet: their traffic leaves this
+# container with the container's own address. Optional arguments limit the rule
+# (-o <interface>).
+# iptables-legacy first, as in the previous images. It needs kernel modules that
+# the host must have loaded already (this container has no /lib/modules); AVADO
+# OS 2 does not load them, so there the nftables version does it. Without this
+# rule a client joins the wifi and gets an address, but nothing answers it, not
+# even the AVADO's DNS (my.ava.do does not resolve).
+masquerade() {
+  local tool error
+  for tool in iptables-legacy iptables; do
+    "$tool" -t nat -D POSTROUTING -s "${SUBNET}/24" "$@" -j MASQUERADE >/dev/null 2>&1
+    if error=$("$tool" -t nat -A POSTROUTING -s "${SUBNET}/24" "$@" -j MASQUERADE 2>&1); then
+      log "NAT for wifi clients is on (${tool}${*:+ $*})."
+      return 0
+    fi
+    log "${tool} does not work on this kernel: ${error%%$'\n'*}"
+  done
+  log "[Error] No NAT rule: WiFi clients cannot reach the AVADO or the internet."
+  return 1
+}
 
 setup_network() {
   local int
@@ -247,12 +265,10 @@ setup_network() {
 
   if [ -n "${OUTGOINGS}" ]; then
     for int in ${OUTGOINGS//,/ }; do
-      $IPTABLES -t nat -D POSTROUTING -s "${SUBNET}/24" -o "$int" -j MASQUERADE >/dev/null 2>&1
-      $IPTABLES -t nat -A POSTROUTING -s "${SUBNET}/24" -o "$int" -j MASQUERADE
+      masquerade -o "$int"
     done
   elif [ "$NAT" = "true" ]; then
-    $IPTABLES -t nat -D POSTROUTING -s "${SUBNET}/24" -j MASQUERADE >/dev/null 2>&1
-    $IPTABLES -t nat -A POSTROUTING -s "${SUBNET}/24" -j MASQUERADE
+    masquerade
   fi
 }
 

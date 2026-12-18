@@ -58,7 +58,7 @@ check "ip_forward on" "[ \"\$(docker exec $C cat /proc/sys/net/ipv4/ip_forward)\
 sleep 6
 check "watchdog quiet on a healthy AP" "! logs | grep -q Warning"
 
-echo "1b. host without the old iptables modules (AVADO OS 2): NAT through nftables"
+echo "1b. host without the old iptables modules: NAT through nftables"
 start "touch /tmp/sim/present /tmp/sim/no_legacy"
 check "hostapd started" "wait_for 10 'logs | grep -q \"Starting hostapd\"'"
 check "NAT rule (nftables)" "docker exec $C iptables -t nat -S POSTROUTING | grep -q '172.33.12.0/24.*MASQUERADE'"

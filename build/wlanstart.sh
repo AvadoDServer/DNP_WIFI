@@ -231,10 +231,10 @@ EOF
 # container with the container's own address. Optional arguments limit the rule
 # (-o <interface>).
 # iptables-legacy first, as in the previous images. It needs kernel modules that
-# the host must have loaded already (this container has no /lib/modules); AVADO
-# OS 2 does not load them, so there the nftables version does it. Without this
-# rule a client joins the wifi and gets an address, but nothing answers it, not
-# even the AVADO's DNS (my.ava.do does not resolve).
+# this container cannot load itself (no /lib/modules). AVADO OS (Debian 11) and
+# AVADO OS 2 (Debian 13) have them today; on a kernel without them the nftables
+# version takes over. Without this rule a client joins the wifi and gets an
+# address, but nothing answers it, not even the AVADO's DNS.
 masquerade() {
   local tool error
   for tool in iptables-legacy iptables; do

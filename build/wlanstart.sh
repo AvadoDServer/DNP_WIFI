@@ -30,6 +30,7 @@
 true ${SUBNET:=172.33.12.0}
 true ${AP_ADDR:=172.33.12.254}
 true ${DNS:=172.33.1.2}
+true ${AVADO_ROUTES:=172.33.0.0/23,172.33.2.0/23}
 true ${NAT:=true}
 true ${INTERFACE:=}
 true ${SSID:=AVADO}
@@ -210,7 +211,18 @@ wmm_enabled=1
 EOF
 }
 
+# The AVADO_ROUTES are for computers that also run ZeroTier. Remote Access gives
+# every computer that joins it the route 172.33.0.0/22 through that AVADO. If
+# that is another AVADO (the box was replaced) or it is offline, my.ava.do does
+# not open on this wifi, while the internet works. A narrower route wins, so
+# each half of that range is offered here, pointing at this box. A client that
+# takes these routes ignores the router option (RFC 3442), hence the default
+# route at the end.
 write_dnsmasq_conf() {
+  local net routes=""
+  for net in ${AVADO_ROUTES//,/ }; do
+    routes="${routes}${net},${AP_ADDR},"
+  done
   mkdir -p "$(dirname "$DNSMASQ_LEASES")"
   cat > "$DNSMASQ_CONF" <<EOF
 # DHCP only, no DNS server (clients use ${DNS})
@@ -222,6 +234,7 @@ dhcp-authoritative
 dhcp-range=${SUBNET::-1}100,${SUBNET::-1}253,255.255.255.0,12h
 dhcp-option=option:router,${AP_ADDR}
 dhcp-option=option:dns-server,${DNS}
+dhcp-option=option:classless-static-route,${routes}0.0.0.0/0,${AP_ADDR}
 dhcp-leasefile=${DNSMASQ_LEASES}
 log-facility=-
 EOF

@@ -165,6 +165,21 @@ check "lease in 172.33.12.100-253" "echo \"\$LEASE\" | grep -Eq 'lease of 172\.3
 check "router + DNS offered" "docker exec $C udhcpc -i cli0 -n -q -t 5 -s /stubs/print-lease 2>/dev/null | grep -q 'router=172.33.12.254 dns=172.33.1.2'"
 check "lease recorded" "docker exec $C cat /var/lib/misc/dnsmasq.leases | grep -q 172.33.12."
 
+echo "10b. routes to the AVADO that win over a remote access (ZeroTier) route"
+# Remote Access gives every joined computer the route 172.33.0.0/22. Both halves
+# of it are offered as narrower routes, plus the default route: a client that
+# takes these routes ignores the router option (RFC 3442).
+# shellcheck disable=SC2034  # read inside check's eval
+ROUTES=$(docker exec $C udhcpc -i cli0 -n -q -t 5 -O staticroutes -s /stubs/print-lease 2>/dev/null)
+check "both halves of 172.33.0.0/22 + default, all via the hotspot" "echo \"\$ROUTES\" | grep -q 'routes=172.33.0.0/23 172.33.12.254 172.33.2.0/23 172.33.12.254 0.0.0.0/0 172.33.12.254\$'"
+check "router still offered for clients without route support" "echo \"\$ROUTES\" | grep -q 'router=172.33.12.254 '"
+
+echo "10c. guest mode: same routes via the guest address"
+start "touch /tmp/sim/present /tmp/sim/veth" -e MODE=guest
+wait_for 10 'logs | grep -q "Starting hostapd"'
+sleep 2
+check "routes via 172.33.100.254" "docker exec $C udhcpc -i cli0 -n -q -t 5 -O staticroutes -s /stubs/print-lease 2>/dev/null | grep -q 'routes=172.33.0.0/23 172.33.100.254 172.33.2.0/23 172.33.100.254 0.0.0.0/0 172.33.100.254\$'"
+
 echo "11. keeps failing: waits longer each time, up to the maximum"
 start "touch /tmp/sim/present /tmp/sim/hostapd_always_die" --restart always -e BACKOFF_BASE=2 -e BACKOFF_MAX=4
 check "4 failures in a row" "wait_for 90 'logs | grep -q \"Failed 4 times in a row\"'"

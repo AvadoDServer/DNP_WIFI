@@ -3,7 +3,8 @@
 # hostapd (test/stubs), using a dummy interface as the wifi card. Checks that
 # the hotspot waits for a late card, leaves a card the host uses alone, hands
 # the card back on stop, restarts when hostapd dies or the AP stops being
-# enabled, and waits longer between restarts when it keeps failing.
+# enabled, waits longer between restarts when it keeps failing, and gives up
+# after a few failed tries until a reboot or a restart of the app.
 #
 # Usage: test/run-tests.sh   (needs Docker; builds the image first)
 set -u
@@ -56,6 +57,21 @@ check "WPA2 CCMP kept" "docker exec $C grep -q '^wpa=2' /etc/hostapd.conf && doc
 check "ip_forward on" "[ \"\$(docker exec $C cat /proc/sys/net/ipv4/ip_forward)\" = 1 ]"
 sleep 6
 check "watchdog quiet on a healthy AP" "! logs | grep -q Warning"
+
+echo "1b. host without the old iptables modules: NAT through nftables"
+start "touch /tmp/sim/present /tmp/sim/no_legacy"
+check "hostapd started" "wait_for 10 'logs | grep -q \"Starting hostapd\"'"
+check "NAT rule (nftables)" "docker exec $C iptables -t nat -S POSTROUTING | grep -q '172.33.12.0/24.*MASQUERADE'"
+check "log says why" "logs | grep -q 'iptables-legacy does not work on this kernel'"
+
+echo "1c. NAT rule limited to the chosen interfaces (OUTGOINGS), also through nftables"
+start "touch /tmp/sim/present /tmp/sim/no_legacy" -e OUTGOINGS=eth0,eth1
+wait_for 10 'logs | grep -q "Starting hostapd"'
+check "one rule per interface" "[ \"\$(docker exec $C iptables -t nat -S POSTROUTING | grep -Ec '172.33.12.0/24 -o eth[01] -j MASQUERADE')\" = 2 ]"
+
+echo "1d. no working iptables at all: says so"
+start "touch /tmp/sim/present /tmp/sim/no_legacy; printf '#!/bin/sh\nexit 4\n' > /usr/local/bin/iptables; chmod +x /usr/local/bin/iptables"
+check "logs the error" "wait_for 10 'logs | grep -q \"Error.*WiFi clients cannot reach\"'"
 
 echo "2. docker stop: fast, exit 0, card handed back"
 T0=$(date +%s); docker stop -t 60 $C >/dev/null; T1=$(date +%s)
@@ -149,6 +165,21 @@ check "lease in 172.33.12.100-253" "echo \"\$LEASE\" | grep -Eq 'lease of 172\.3
 check "router + DNS offered" "docker exec $C udhcpc -i cli0 -n -q -t 5 -s /stubs/print-lease 2>/dev/null | grep -q 'router=172.33.12.254 dns=172.33.1.2'"
 check "lease recorded" "docker exec $C cat /var/lib/misc/dnsmasq.leases | grep -q 172.33.12."
 
+echo "10b. routes to the AVADO that win over a remote access (ZeroTier) route"
+# Remote Access gives every joined computer the route 172.33.0.0/22. Both halves
+# of it are offered as narrower routes, plus the default route: a client that
+# takes these routes ignores the router option (RFC 3442).
+# shellcheck disable=SC2034  # read inside check's eval
+ROUTES=$(docker exec $C udhcpc -i cli0 -n -q -t 5 -O staticroutes -s /stubs/print-lease 2>/dev/null)
+check "both halves of 172.33.0.0/22 + default, all via the hotspot" "echo \"\$ROUTES\" | grep -q 'routes=172.33.0.0/23 172.33.12.254 172.33.2.0/23 172.33.12.254 0.0.0.0/0 172.33.12.254\$'"
+check "router still offered for clients without route support" "echo \"\$ROUTES\" | grep -q 'router=172.33.12.254 '"
+
+echo "10c. guest mode: same routes via the guest address"
+start "touch /tmp/sim/present /tmp/sim/veth" -e MODE=guest
+wait_for 10 'logs | grep -q "Starting hostapd"'
+sleep 2
+check "routes via 172.33.100.254" "docker exec $C udhcpc -i cli0 -n -q -t 5 -O staticroutes -s /stubs/print-lease 2>/dev/null | grep -q 'routes=172.33.0.0/23 172.33.100.254 172.33.2.0/23 172.33.100.254 0.0.0.0/0 172.33.100.254\$'"
+
 echo "11. keeps failing: waits longer each time, up to the maximum"
 start "touch /tmp/sim/present /tmp/sim/hostapd_always_die" --restart always -e BACKOFF_BASE=2 -e BACKOFF_MAX=4
 check "4 failures in a row" "wait_for 90 'logs | grep -q \"Failed 4 times in a row\"'"
@@ -179,6 +210,23 @@ check "next failure restarts at once" "wait_for 15 'after_reset | grep -q \"host
 echo "14. count from an earlier boot is ignored"
 start "touch /tmp/sim/present /tmp/sim/hostapd_die; mkdir -p /var/lib/avado-wifi; echo 'another-boot 6' > /var/lib/avado-wifi/failures"
 check "restarts at once" "wait_for 15 'logs | grep -q \"hostapd exited\"' && sleep 1 && ! logs | grep -q 'in a row'"
+
+echo "15. keeps failing: gives up, hands the card back and leaves it alone"
+start "touch /tmp/sim/present /tmp/sim/hostapd_always_die" --restart always -e BACKOFF_BASE=1 -e BACKOFF_MAX=2 -e GIVE_UP_AFTER=3
+check "gives up after 3 tries" "wait_for 90 'logs | grep -q \"failed 3 times in a row. Giving up until the AVADO restarts\"'"
+check "card handed back" "[ \"\$(events | tail -1)\" = handed-back ]"
+CLAIMS=$(events | grep -c claimed)
+sleep 8
+check "no new try afterwards" "[ \$(events | grep -c claimed) -eq $CLAIMS ] && [ \"\$(state | cut -d' ' -f1)\" = running ]"
+check "only 2 restarts by Docker" "[ \"\$(state | cut -d' ' -f3)\" = 2 ]"
+T0=$(date +%s); docker stop -t 60 $C >/dev/null; T1=$(date +%s)
+check "docker stop after giving up: <= 5 s (took $((T1 - T0)) s), exit 0" "[ $((T1 - T0)) -le 5 ] && [ \"\$(state | cut -d' ' -f2)\" = 0 ]"
+
+echo "16. restarting the app after giving up: one more try, then gives up again at once"
+docker start $C >/dev/null
+check "says it tries once more" "wait_for 10 'logs | grep -q \"Restarted after giving up: trying once more\"'"
+check "claims the card again" "wait_for 20 '[ \$(events | grep -c claimed) -gt $CLAIMS ]'"
+check "gives up again without waiting" "wait_for 30 '[ \$(logs | grep -c \"Giving up until the AVADO restarts\") -ge 2 ]' && ! logs | sed -n '/trying once more/,\$p' | grep -q 'waiting'"
 
 docker rm -f $C >/dev/null 2>&1
 rm -rf "$WORK"

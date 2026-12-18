@@ -1,0 +1,8 @@
+#!/bin/sh
+# Real iptables-legacy, unless the test plays a host without the old iptables
+# modules; then it fails the way it does on such a kernel.
+if [ -f /tmp/sim/no_legacy ]; then
+  echo "iptables v1.8.13 (legacy): can't initialize iptables table \`nat': Table does not exist (do you need to insmod?)" >&2
+  exit 3
+fi
+exec /usr/sbin/iptables-legacy "$@"

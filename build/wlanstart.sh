@@ -20,13 +20,17 @@
 #   the card up from scratch.
 # - If that keeps happening (for example a card whose firmware crashes every
 #   time the access point starts), each new try waits longer: the first
-#   restart is immediate, then 30 s, 1, 2, 4, 8 and at most 10 minutes. The
-#   count starts over after 10 minutes of a working access point or a reboot.
+#   restart is immediate, then 30 s, 1 and 2 minutes. After 5 failed tries in
+#   a row it gives up until the AVADO restarts: the card is handed back to the
+#   host and left alone, instead of being reset over and over all day.
+#   Restarting the WiFi app gives it one more try. The count starts over after
+#   10 minutes of a working access point or a reboot.
 
 # Default values
 true ${SUBNET:=172.33.12.0}
 true ${AP_ADDR:=172.33.12.254}
 true ${DNS:=172.33.1.2}
+true ${AVADO_ROUTES:=172.33.0.0/23,172.33.2.0/23}
 true ${NAT:=true}
 true ${INTERFACE:=}
 true ${SSID:=AVADO}
@@ -47,6 +51,8 @@ true ${START_GRACE:=60}
 true ${BACKOFF_BASE:=30}
 true ${BACKOFF_MAX:=600}
 true ${STABLE_AFTER:=600}
+# Failed tries in a row after which the hotspot stops trying until a reboot.
+true ${GIVE_UP_AFTER:=5}
 
 WLAN=wlan0
 HOSTAPD_CONF=/etc/hostapd.conf
@@ -205,7 +211,18 @@ wmm_enabled=1
 EOF
 }
 
+# The AVADO_ROUTES are for computers that also run ZeroTier. Remote Access gives
+# every computer that joins it the route 172.33.0.0/22 through that AVADO. If
+# that is another AVADO (the box was replaced) or it is offline, my.ava.do does
+# not open on this wifi, while the internet works. A narrower route wins, so
+# each half of that range is offered here, pointing at this box. A client that
+# takes these routes ignores the router option (RFC 3442), hence the default
+# route at the end.
 write_dnsmasq_conf() {
+  local net routes=""
+  for net in ${AVADO_ROUTES//,/ }; do
+    routes="${routes}${net},${AP_ADDR},"
+  done
   mkdir -p "$(dirname "$DNSMASQ_LEASES")"
   cat > "$DNSMASQ_CONF" <<EOF
 # DHCP only, no DNS server (clients use ${DNS})
@@ -217,14 +234,33 @@ dhcp-authoritative
 dhcp-range=${SUBNET::-1}100,${SUBNET::-1}253,255.255.255.0,12h
 dhcp-option=option:router,${AP_ADDR}
 dhcp-option=option:dns-server,${DNS}
+dhcp-option=option:classless-static-route,${routes}0.0.0.0/0,${AP_ADDR}
 dhcp-leasefile=${DNSMASQ_LEASES}
 log-facility=-
 EOF
 }
 
-# iptables-legacy keeps the same backend as the previous images.
-IPTABLES=iptables
-command -v iptables-legacy >/dev/null 2>&1 && IPTABLES=iptables-legacy
+# Let wifi clients reach the AVADO and the internet: their traffic leaves this
+# container with the container's own address. Optional arguments limit the rule
+# (-o <interface>).
+# iptables-legacy first, as in the previous images. It needs kernel modules that
+# this container cannot load itself (no /lib/modules). AVADO OS (Debian 11) and
+# AVADO OS 2 (Debian 13) have them today; on a kernel without them the nftables
+# version takes over. Without this rule a client joins the wifi and gets an
+# address, but nothing answers it, not even the AVADO's DNS.
+masquerade() {
+  local tool error
+  for tool in iptables-legacy iptables; do
+    "$tool" -t nat -D POSTROUTING -s "${SUBNET}/24" "$@" -j MASQUERADE >/dev/null 2>&1
+    if error=$("$tool" -t nat -A POSTROUTING -s "${SUBNET}/24" "$@" -j MASQUERADE 2>&1); then
+      log "NAT for wifi clients is on (${tool}${*:+ $*})."
+      return 0
+    fi
+    log "${tool} does not work on this kernel: ${error%%$'\n'*}"
+  done
+  log "[Error] No NAT rule: WiFi clients cannot reach the AVADO or the internet."
+  return 1
+}
 
 setup_network() {
   local int
@@ -242,12 +278,10 @@ setup_network() {
 
   if [ -n "${OUTGOINGS}" ]; then
     for int in ${OUTGOINGS//,/ }; do
-      $IPTABLES -t nat -D POSTROUTING -s "${SUBNET}/24" -o "$int" -j MASQUERADE >/dev/null 2>&1
-      $IPTABLES -t nat -A POSTROUTING -s "${SUBNET}/24" -o "$int" -j MASQUERADE
+      masquerade -o "$int"
     done
   elif [ "$NAT" = "true" ]; then
-    $IPTABLES -t nat -D POSTROUTING -s "${SUBNET}/24" -j MASQUERADE >/dev/null 2>&1
-    $IPTABLES -t nat -A POSTROUTING -s "${SUBNET}/24" -j MASQUERADE
+    masquerade
   fi
 }
 
@@ -318,16 +352,30 @@ backoff_delay() {
   echo "$delay"
 }
 
+save_failures() {
+  mkdir -p "$(dirname "$FAILURES_FILE")"
+  echo "$BOOT_ID $1" > "$FAILURES_FILE"
+}
+
+# Stop trying until the AVADO restarts. The card is already back on the host.
+# Stays running (and stops fast) so Docker's restart policy does not start
+# another try; only a reboot, an update or restarting the app does.
+give_up() {
+  log "[Error] The access point failed $1 times in a row. Giving up until the AVADO restarts, so the wifi card is left alone. Restart the WiFi app to try again."
+  while true; do pause 3600; done
+}
+
 # Restart the whole container (Docker's restart policy brings it back). The
 # card goes back to the host first; if this keeps failing, wait longer before
-# each new try so a crashing card is not reset over and over.
+# each new try so a crashing card is not reset over and over, and give up
+# after GIVE_UP_AFTER tries in a row.
 restart_container() {
   local failures delay
   log "[Error] $1. Restarting the access point."
   release
   failures=$(( $(failures_so_far) + 1 ))
-  mkdir -p "$(dirname "$FAILURES_FILE")"
-  echo "$BOOT_ID $failures" > "$FAILURES_FILE"
+  save_failures "$failures"
+  [ "$failures" -ge "$GIVE_UP_AFTER" ] && give_up "$failures"
   delay=$(backoff_delay "$failures")
   if [ "$delay" -gt 0 ]; then
     log "Failed ${failures} times in a row: waiting ${delay} s before the next try, so the wifi card can recover."
@@ -343,6 +391,14 @@ restart_container() {
 
 # A count from an earlier boot does not apply any more.
 [ "$(failures_so_far)" -eq 0 ] && rm -f "$FAILURES_FILE"
+
+# After giving up this container never exits by itself, so a start with the
+# full count means someone restarted the app: one more try, and if that
+# fails too, give up again at once.
+if [ "$(failures_so_far)" -ge "$GIVE_UP_AFTER" ]; then
+  log "Restarted after giving up: trying once more."
+  save_failures $((GIVE_UP_AFTER - 1))
+fi
 
 claim_interface
 write_hostapd_conf
